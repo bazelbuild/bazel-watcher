@@ -42,13 +42,19 @@ import (
 type fakeFSNotifyWatcher struct {
 	ErrorChan chan error
 	EventChan chan common.Event
+	Watched   []string
+	Updates   int
 }
 
 var _ common.Watcher = &fakeFSNotifyWatcher{}
 
-func (w *fakeFSNotifyWatcher) Close() error                   { return nil }
-func (w *fakeFSNotifyWatcher) UpdateAll(names []string) error { return nil }
-func (w *fakeFSNotifyWatcher) Events() chan common.Event      { return w.EventChan }
+func (w *fakeFSNotifyWatcher) Close() error { return nil }
+func (w *fakeFSNotifyWatcher) UpdateAll(names []string) error {
+	w.Watched = names
+	w.Updates++
+	return nil
+}
+func (w *fakeFSNotifyWatcher) Events() chan common.Event { return w.EventChan }
 
 var oldCommandDefaultCommand = command.DefaultCommand
 
@@ -339,6 +345,278 @@ func TestIBazelLoop(t *testing.T) {
 	step() // Actually run the command
 	assertRun()
 	assertState(WAIT)
+}
+
+func mustWriteFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("failed to create %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(""), 0o600); err != nil {
+		t.Fatalf("failed to write %s: %v", path, err)
+	}
+}
+
+type newPathsFixture struct {
+	i        *IBazel
+	bazel    *mock_bazel.MockBazel
+	source   *fakeFSNotifyWatcher
+	dir      string
+	existing string
+	target   string
+	changes  [][]command.Change // Pending changes at each build
+}
+
+func newNewPathsFixture(t *testing.T) *newPathsFixture {
+	t.Helper()
+	log.SetTesting(t)
+
+	i, mockBazel := newIBazel(t)
+	t.Cleanup(i.Cleanup)
+	i.SetDebounceDuration(time.Millisecond)
+
+	outputBase := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outputBase, "external"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mockBazel.SetInfo(map[string]string{
+		"output_base":  outputBase,
+		"install_base": t.TempDir(),
+	})
+
+	source := &fakeFSNotifyWatcher{EventChan: make(chan common.Event, 1)}
+	i.sourceFileWatcher = source
+	i.buildFileWatcher = &fakeFSNotifyWatcher{EventChan: make(chan common.Event, 1)}
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildFile := filepath.Join(dir, "BUILD")
+	mustWriteFile(t, buildFile)
+	existing := filepath.Join(dir, "existing.ts")
+	mustWriteFile(t, existing)
+	if err := os.Mkdir(filepath.Join(dir, "unwatched"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	i.workspaceFinder = &dirWorkspace{dir: dir}
+
+	f := &newPathsFixture{i: i, bazel: mockBazel, source: source, dir: dir, existing: existing, target: "//my:target"}
+	buildLabel := f.label(buildFile)
+	ruleType := blaze_query.Target_RULE
+	sourceFileType := blaze_query.Target_SOURCE_FILE
+	mockBazel.AddCQueryResponse(fmt.Sprintf(targetQuery, f.target), &analysispb.CqueryResult{
+		Results: []*analysispb.ConfiguredTarget{{
+			Target: &blaze_query.Target{Type: &ruleType, Rule: &blaze_query.Rule{Name: &f.target}},
+		}},
+	})
+	mockBazel.AddQueryResponse(fmt.Sprintf(buildQuery, fmt.Sprintf("%q", f.target)), &blaze_query.QueryResult{
+		Target: []*blaze_query.Target{{Type: &sourceFileType, SourceFile: &blaze_query.SourceFile{Name: &buildLabel}}},
+	})
+	f.setInputs(existing)
+
+	i.watchFiles([]string{buildFile}, i.buildFileWatcher)
+	i.watchFiles([]string{existing}, source)
+	i.state = WAIT
+	return f
+}
+
+// setInputs sets the source files that the mock Bazel reports for the target.
+func (f *newPathsFixture) setInputs(paths ...string) {
+	sourceFileType := blaze_query.Target_SOURCE_FILE
+	results := make([]*analysispb.ConfiguredTarget, len(paths))
+	for n, path := range paths {
+		label := f.label(path)
+		results[n] = &analysispb.ConfiguredTarget{
+			Target: &blaze_query.Target{Type: &sourceFileType, SourceFile: &blaze_query.SourceFile{Name: &label}},
+		}
+	}
+	f.bazel.AddCQueryResponse(fmt.Sprintf(sourceQuery, f.target), &analysispb.CqueryResult{Results: results})
+}
+
+// label returns the label of a file in the fixture's workspace, as Bazel reports it.
+func (f *newPathsFixture) label(path string) string {
+	rel, err := filepath.Rel(f.dir, path)
+	if err != nil {
+		panic(err)
+	}
+	return "//:" + filepath.ToSlash(rel)
+}
+
+type dirWorkspace struct {
+	workspace.FakeWorkspace
+	dir string
+}
+
+func (w *dirWorkspace) FindWorkspace() (string, error) {
+	return w.dir, nil
+}
+
+func (f *newPathsFixture) send(t *testing.T, op common.Op, path string) State {
+	t.Helper()
+	f.i.sourceFileWatcher.Events() <- common.Event{Op: op, Name: path}
+	f.step()
+	return f.i.state
+}
+
+func (f *newPathsFixture) step() {
+	f.i.iteration("build", func(...string) (*bytes.Buffer, error) {
+		f.changes = append(f.changes, f.i.pendingChanges)
+		return nil, nil
+	}, []string{f.target}, f.target)
+}
+
+func (f *newPathsFixture) settle(t *testing.T) {
+	t.Helper()
+	for n := 0; f.i.state != WAIT; n++ {
+		if n > 5 {
+			t.Fatalf("stuck in state %s", f.i.state)
+		}
+		f.step()
+	}
+}
+
+func (f *newPathsFixture) watchedDirs() map[string]bool {
+	dirs := map[string]bool{}
+	for _, d := range f.source.Watched {
+		dirs[d] = true
+	}
+	return dirs
+}
+
+func TestNewPaths_createdInputRebuilds(t *testing.T) {
+	f := newNewPathsFixture(t)
+	created := filepath.Join(f.dir, "created.ts")
+	mustWriteFile(t, created)
+	f.setInputs(f.existing, created)
+
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, created), "Creating a file in a watched directory")
+	f.settle(t)
+	assertEqual(t, [][]command.Change{{{Path: created, Kind: "source"}}}, f.changes, "Builds after creating an input")
+
+	assertEqual(t, DEBOUNCE_RUN, f.send(t, common.Write, created), "Editing the created input")
+	f.settle(t)
+	assertEqual(t, 2, len(f.changes), "Builds after editing the created input")
+}
+
+func TestNewPaths_createdNonInputDoesNotRebuild(t *testing.T) {
+	f := newNewPathsFixture(t)
+	created := filepath.Join(f.dir, "server.log")
+	mustWriteFile(t, created)
+
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, created), "Creating a file in a watched directory")
+	f.settle(t)
+	assertEqual(t, 0, len(f.changes), "Builds after creating a file that is not an input")
+
+	assertEqual(t, WAIT, f.send(t, common.Write, created), "Writing to a file that is not an input")
+	assertEqual(t, 0, len(f.changes), "Builds after writing to a file that is not an input")
+}
+
+func TestNewPaths_removedBeforeQueryIsIgnored(t *testing.T) {
+	f := newNewPathsFixture(t)
+	created := filepath.Join(f.dir, "4913")
+	mustWriteFile(t, created)
+
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, created), "Creating a file in a watched directory")
+	if err := os.Remove(created); err != nil {
+		t.Fatal(err)
+	}
+	updates := f.source.Updates
+	f.settle(t)
+	assertEqual(t, updates, f.source.Updates, "Source watch updates, which happen on each query")
+	assertEqual(t, 0, len(f.changes), "Builds")
+}
+
+func TestNewPaths_editDuringQueryDebounceRebuilds(t *testing.T) {
+	f := newNewPathsFixture(t)
+	created := filepath.Join(f.dir, "server.log")
+	mustWriteFile(t, created)
+
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, created), "Creating a file in a watched directory")
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Write, f.existing), "Editing an input while debouncing the query")
+	f.settle(t)
+	assertEqual(t, [][]command.Change{{{Path: f.existing, Kind: "source"}}}, f.changes, "Builds")
+}
+
+func TestNewPaths_createdDuringRunDebounceRequeriesAndRebuilds(t *testing.T) {
+	f := newNewPathsFixture(t)
+	created := filepath.Join(f.dir, "created.ts")
+	mustWriteFile(t, created)
+	f.setInputs(f.existing, created)
+
+	assertEqual(t, DEBOUNCE_RUN, f.send(t, common.Write, f.existing), "Editing an input")
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, created), "Creating a file while debouncing the build")
+	f.settle(t)
+	assertEqual(t, 1, len(f.changes), "Builds")
+
+	assertEqual(t, DEBOUNCE_RUN, f.send(t, common.Write, created), "Editing the created input")
+}
+
+func TestNewPaths_ignoresEditorTempFilesAndUnwatchedDirectories(t *testing.T) {
+	for _, name := range []string{
+		".created.ts.swp",
+		"created.ts~",
+		"#created.ts#",
+		"created.ts___jb_tmp___",
+		filepath.Join("unwatched", "created.ts"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newNewPathsFixture(t)
+			path := filepath.Join(f.dir, name)
+			mustWriteFile(t, path)
+
+			assertEqual(t, WAIT, f.send(t, common.Create, path), "Creating "+name)
+			assertEqual(t, WAIT, f.send(t, common.Write, path), "Editing "+name)
+		})
+	}
+}
+
+func TestNewPaths_createdDirectoryIsWatched(t *testing.T) {
+	f := newNewPathsFixture(t)
+	sub := filepath.Join(f.dir, "sub")
+	deeper := filepath.Join(sub, "deeper")
+	if err := os.MkdirAll(deeper, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	assertEqual(t, WAIT, f.send(t, common.Create, sub), "Creating an empty directory in a watched directory")
+	want := map[string]bool{
+		f.dir + string(filepath.Separator):  true,
+		sub + string(filepath.Separator):    true,
+		deeper + string(filepath.Separator): true,
+	}
+	assertEqual(t, want, f.watchedDirs(), "Watched directories")
+
+	created := filepath.Join(deeper, "created.ts")
+	mustWriteFile(t, created)
+	f.setInputs(f.existing, created)
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, created), "Creating a file in the created directory")
+	f.settle(t)
+	assertEqual(t, 1, len(f.changes), "Builds after creating an input in the created directory")
+	assertEqual(t, want, f.watchedDirs(), "Watched directories after the query")
+}
+
+func TestNewPaths_createdDirectoryWithFilesRequeries(t *testing.T) {
+	f := newNewPathsFixture(t)
+	sub := filepath.Join(f.dir, "sub")
+	mustWriteFile(t, filepath.Join(sub, "deeper", "nested.ts"))
+
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, sub), "Creating a directory with files in a watched directory")
+}
+
+func TestNewPaths_largeCreatedDirectoryRequeriesWithoutWatching(t *testing.T) {
+	f := newNewPathsFixture(t)
+	big := filepath.Join(f.dir, "big")
+	for n := 0; n <= maxNewDirs; n++ {
+		if err := os.MkdirAll(filepath.Join(big, fmt.Sprintf("d%d", n)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertEqual(t, DEBOUNCE_QUERY, f.send(t, common.Create, big), "Creating a directory with many subdirectories")
+	if f.watchedDirs()[big+string(filepath.Separator)] {
+		t.Errorf("Directories under a large created directory should not be watched")
+	}
 }
 
 func TestIBazelBuild(t *testing.T) {

@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -89,6 +91,13 @@ type IBazel struct {
 	sourceFileWatcher common.Watcher
 
 	filesWatched map[common.Watcher]map[string]struct{} // Inner map is a surrogate for a set
+	dirsWatched  map[common.Watcher]map[string]struct{}
+	newDirs      map[string]struct{} // Created source directories, watched even before they contain inputs
+	newPaths     map[string]struct{} // Paths created in source directories since the last query
+
+	// The pending query was triggered only by newPaths, so rebuild only if it
+	// finds different files to watch.
+	queryForNewPaths bool
 
 	lifecycleListeners []Lifecycle
 	pendingChanges     []command.Change
@@ -106,6 +115,9 @@ func New(version string) (*IBazel, error) {
 
 	i.debounceDuration = 100 * time.Millisecond
 	i.filesWatched = map[common.Watcher]map[string]struct{}{}
+	i.dirsWatched = map[common.Watcher]map[string]struct{}{}
+	i.newDirs = map[string]struct{}{}
+	i.newPaths = map[string]struct{}{}
 	i.workspaceFinder = &workspace.MainWorkspace{}
 
 	i.sigs = make(chan os.Signal, 1)
@@ -302,7 +314,10 @@ func (i *IBazel) iteration(commandName string, commandToRun runnableCommand, tar
 	case WAIT:
 		select {
 		case e := <-i.sourceFileWatcher.Events():
-			if _, ok := i.filesWatched[i.sourceFileWatcher][e.Name]; ok && e.Op&modifyingEvents != 0 {
+			if i.noteNewPath(e) {
+				i.queryForNewPaths = true
+				i.state = DEBOUNCE_QUERY
+			} else if _, ok := i.filesWatched[i.sourceFileWatcher][e.Name]; ok && e.Op&modifyingEvents != 0 {
 				log.Logf("Changed: %q. Rebuilding...", e.Name)
 				i.changeDetected(targets, "source", e.Name)
 				i.state = DEBOUNCE_RUN
@@ -319,18 +334,41 @@ func (i *IBazel) iteration(commandName string, commandToRun runnableCommand, tar
 		case e := <-i.buildFileWatcher.Events():
 			if _, ok := i.filesWatched[i.buildFileWatcher][e.Name]; ok && e.Op&modifyingEvents != 0 {
 				i.changeDetected(targets, "graph", e.Name)
+				i.queryForNewPaths = false
 			}
 			i.state = DEBOUNCE_QUERY
+		case e := <-i.sourceFileWatcher.Events():
+			if _, ok := i.filesWatched[i.sourceFileWatcher][e.Name]; ok && e.Op&modifyingEvents != 0 {
+				i.changeDetected(targets, "source", e.Name)
+				i.queryForNewPaths = false
+			} else {
+				i.noteNewPath(e)
+			}
 		case <-time.After(i.debounceDuration):
 			i.state = QUERY
 		}
 	case QUERY:
+		if i.queryForNewPaths {
+			created := i.existingNewPath()
+			if created == "" {
+				i.queryForNewPaths = false
+				i.newPaths = map[string]struct{}{}
+				i.state = WAIT
+				break
+			}
+			log.Logf("Created: %q. Requerying...", created)
+		}
+
 		// Query for which files to watch.
 		log.Logf("Querying for files to watch...")
+		oldBuildFiles := i.filesWatched[i.buildFileWatcher]
+		oldSourceFiles := i.filesWatched[i.sourceFileWatcher]
+		queryFailed := false
 
 		toWatchBuildFiles, err := i.queryForBuildFiles(joinedTargets)
 		if err != nil {
 			log.Errorf("Error querying for build files: %v", err)
+			queryFailed = true
 		} else {
 			i.watchFiles(toWatchBuildFiles, i.buildFileWatcher)
 		}
@@ -338,18 +376,44 @@ func (i *IBazel) iteration(commandName string, commandToRun runnableCommand, tar
 		toWatchSourceFiles, err := i.queryForSourceFiles(joinedTargets)
 		if err != nil {
 			log.Errorf("Error querying for source files: %v", err)
+			queryFailed = true
 		} else {
 			i.watchFiles(toWatchSourceFiles, i.sourceFileWatcher)
 		}
 
+		i.newPaths = map[string]struct{}{}
 		i.state = RUN
+		if i.queryForNewPaths {
+			i.queryForNewPaths = false
+			newSourceFiles := i.filesWatched[i.sourceFileWatcher]
+			if !queryFailed && sameKeys(oldBuildFiles, i.filesWatched[i.buildFileWatcher]) && sameKeys(oldSourceFiles, newSourceFiles) {
+				log.Logf("No inputs changed.")
+				i.state = WAIT
+				break
+			}
+			var added []string
+			for path := range newSourceFiles {
+				if _, ok := oldSourceFiles[path]; !ok {
+					added = append(added, path)
+				}
+			}
+			sort.Strings(added)
+			for _, path := range added {
+				i.changeDetected(targets, "source", path)
+			}
+			if len(added) == 0 {
+				i.changeDetected(targets, "graph", "")
+			}
+		}
 	case DEBOUNCE_RUN:
 		select {
 		case e := <-i.sourceFileWatcher.Events():
-			if _, ok := i.filesWatched[i.sourceFileWatcher][e.Name]; ok && e.Op&modifyingEvents != 0 {
+			i.state = DEBOUNCE_RUN
+			if i.noteNewPath(e) {
+				i.state = DEBOUNCE_QUERY
+			} else if _, ok := i.filesWatched[i.sourceFileWatcher][e.Name]; ok && e.Op&modifyingEvents != 0 {
 				i.changeDetected(targets, "source", e.Name)
 			}
-			i.state = DEBOUNCE_RUN
 		case <-time.After(i.debounceDuration):
 			i.state = RUN
 		}
@@ -660,6 +724,16 @@ func (i *IBazel) watchFiles(toWatch []string, watcher common.Watcher) {
 		uniqueDirectories[parentDirectory] = struct{}{}
 	}
 
+	if watcher == i.sourceFileWatcher {
+		for dir := range i.newDirs {
+			if _, err := os.Stat(dir); err != nil {
+				delete(i.newDirs, dir)
+			} else {
+				uniqueDirectories[dir] = struct{}{}
+			}
+		}
+	}
+
 	watchList := keys(uniqueDirectories)
 	err := watcher.UpdateAll(watchList)
 	if err != nil {
@@ -671,6 +745,106 @@ func (i *IBazel) watchFiles(toWatch []string, watcher common.Watcher) {
 	}
 
 	i.filesWatched[watcher] = filesWatched
+	i.dirsWatched[watcher] = uniqueDirectories
+}
+
+const maxNewDirs = 1000
+
+// noteNewPath records a file or directory created directly inside a watched
+// source directory, so the next query can check whether Bazel uses it, and
+// reports whether that query is needed. Created directories are watched so files
+// created in them later are noticed too. Directory keys keep the trailing
+// separator from filepath.Split so UpdateAll diffs against the same strings it
+// was given.
+func (i *IBazel) noteNewPath(e common.Event) bool {
+	if e.Op&common.Create == 0 {
+		return false
+	}
+	if _, ok := i.filesWatched[i.sourceFileWatcher][e.Name]; ok {
+		return false
+	}
+	dirs := i.dirsWatched[i.sourceFileWatcher]
+	parent, name := filepath.Split(e.Name)
+	if _, ok := dirs[parent]; !ok || isEditorTempFile(name) {
+		return false
+	}
+	info, err := os.Lstat(e.Name)
+	if err != nil {
+		return false
+	}
+	if !info.IsDir() {
+		i.newPaths[e.Name] = struct{}{}
+		return true
+	}
+
+	var newDirs []string
+	walkSourceTree(e.Name, func(path string, d fs.DirEntry) error {
+		if d.IsDir() {
+			newDirs = append(newDirs, path+string(filepath.Separator))
+		}
+		if len(newDirs) > maxNewDirs {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if len(newDirs) > maxNewDirs {
+		i.newPaths[e.Name] = struct{}{}
+		return true
+	}
+	for _, d := range newDirs {
+		i.newDirs[d] = struct{}{}
+		dirs[d] = struct{}{}
+	}
+	if err := i.sourceFileWatcher.UpdateAll(keys(dirs)); err != nil {
+		log.Errorf("Error(s) updating watch list:\n %v", err)
+	}
+
+	// Files created before the new directories were watched produce no events.
+	hasFiles := false
+	walkSourceTree(e.Name, func(path string, d fs.DirEntry) error {
+		if !d.IsDir() {
+			hasFiles = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if hasFiles {
+		i.newPaths[e.Name] = struct{}{}
+	}
+	return hasFiles
+}
+
+func (i *IBazel) existingNewPath() string {
+	paths := keys(i.newPaths)
+	sort.Strings(paths)
+	for _, path := range paths {
+		if _, err := os.Lstat(path); err == nil {
+			return path
+		}
+	}
+	return ""
+}
+
+func walkSourceTree(root string, fn func(path string, d fs.DirEntry) error) {
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if path != root && isEditorTempFile(d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		return fn(path, d)
+	})
+}
+
+func isEditorTempFile(name string) bool {
+	return strings.HasPrefix(name, ".") ||
+		strings.HasSuffix(name, "~") ||
+		(len(name) > 1 && strings.HasPrefix(name, "#") && strings.HasSuffix(name, "#")) ||
+		strings.Contains(name, "___jb_")
 }
 
 func (i *IBazel) labelsToWatch(labels []string) ([]string, error) {
@@ -729,6 +903,18 @@ func (i *IBazel) cQueryArgs(args ...string) []string {
 func parseTarget(label string) (repo string, target string) {
 	parts := strings.Split(strings.TrimPrefix(label, "@"), "//")
 	return parts[0], parts[1]
+}
+
+func sameKeys(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func keys(m map[string]struct{}) []string {
